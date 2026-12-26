@@ -5,18 +5,21 @@
      node server.js --online        the same, plus a Cloudflare Quick Tunnel with a public address
    Options: --port 8787   --name "My phone"   --no-discovery   --data folder
             --reset-password "Name"      gives an account a new password and prints it
-   Worlds, characters, accounts, friends and messages are saved in one SQLite file, tenth-song.db, next to this program. */
+   Worlds, characters, accounts, friends and messages are saved in one SQLite file, tenth-song.db, next to this program,
+   or in the folder named by --data or the DATA_DIR variable (on Railway: the volume, /app/data). */
 const http = require('http'), https = require('https'), net = require('net'), fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto'), dgram = require('dgram'), zlib = require('zlib'), { spawn, execFile } = require('child_process');
 const openStore = require('./store'), openSocial = require('./social');
 const { WebSocketServer } = require('./vendor/ws');
 
 const PROTO = 4, ROOT = __dirname;
 const argv = process.argv.slice(2), opt = (n, d) => { const i = argv.indexOf('--' + n); return i < 0 ? d : argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true };
-const PORT = +opt('port', process.env.PORT || 8787), ONLINE = !!opt('online', false), DATA = path.resolve(ROOT, String(opt('data', '.'))), OLD = opt('data', false) ? DATA : path.join(ROOT, 'worlds'), UDP_PORT = +opt('udp', 41235), GRACE = +opt('grace', 20000);
+const PORT = +opt('port', process.env.PORT || 8787), ONLINE = !!opt('online', false), DIR = opt('data', process.env.DATA_DIR), DATA = path.resolve(ROOT, String(DIR || '.')), OLD = DIR ? DATA : path.join(ROOT, 'worlds'), UDP_PORT = +opt('udp', 41235), GRACE = +opt('grace', 20000);
 const SRV_NAME = String(opt('name', os.hostname() && os.hostname() !== 'localhost' ? os.hostname() : 'This phone')).slice(0, 32), SRV_ID = crypto.randomBytes(6).toString('hex');
 /* the clock everyone's movement is timed with, and an optional relay for direct lines (--turn "turn:host:3478 user password") */
 const clock = () => Math.round(performance.now() * 10) / 10, TURN = (t => t && t !== true ? { urls: [String(t).split(/\s+/)[0]], username: String(t).split(/\s+/)[1] || '', credential: String(t).split(/\s+/)[2] || '' } : null)(opt('turn', ''));
-const status = { tunnel: ONLINE ? 'starting' : 'off', url: null, https: false, started: Date.now() };
+/* on Railway the server is already public at its own domain, so it needs no tunnel and has no local network to advertise */
+const HOSTED = !ONLINE && process.env.RAILWAY_PUBLIC_DOMAIN ? 'https://' + process.env.RAILWAY_PUBLIC_DOMAIN : null;
+const status = { tunnel: ONLINE ? 'starting' : 'off', url: HOSTED, ready: !!HOSTED, https: false, started: Date.now() };
 const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), ...a);
 
 /* ---------- small helpers ---------- */
@@ -26,6 +29,7 @@ const normCode = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const hash = t => crypto.createHash('sha256').update(String(t)).digest('hex').slice(0, 24);
 const num = v => typeof v === 'number' && isFinite(v);
 function lanIPs() {
+  if (HOSTED) return [];
   const out = new Set; try { for (const l of Object.values(os.networkInterfaces())) for (const a of l) if ((a.family === 'IPv4' || a.family === 4) && !a.internal && !a.address.startsWith('169.254.')) out.add(a.address) } catch (e) { }
   for (const a of extraIPs) out.add(a);
   const rank = a => /^192\.168\./.test(a) ? 0 : /^172\.(1[6-9]|2\d|3[01])\./.test(a) ? 1 : /^10\./.test(a) ? 2 : 3;
@@ -143,7 +147,7 @@ function join(ws, m) {
   ws.cl = c; ws.alive = true; c.own = isHost; c.acc = me0.acc; c.sh = me0.h; c.base = ++w.conn; const me = w.people[th] || (w.people[th] = { name }); me.name = name; me.seen = Date.now(); if (isHost) w.hostName = name; w.played = Date.now(); w.hd = true; w.jp.add(th);
   const since = m.rev && m.world === w.id && m.rev <= w.rev ? m.rev : 0, kv = []; for (const [k, e] of w.kv) if (e.r > since && (since || e.v !== null)) kv.push([k, e.v]);
   const h = w.host();
-  c.send({ t: 'welcome', n: clock(), v: PROTO, p: c.p, base: c.base, resumed, since, rev: w.rev, w: { id: w.id, name: w.name, code: w.code, seed: w.seed, gv: w.gv, max: w.max, vr: w.vr, priv: w.priv, pvp: w.pvp, sr: w.sr, ws: w.ws, hostName: w.hostName, on: ONLINE ? 1 : 0, turn: TURN || undefined }, name, acc: c.acc, mine: isHost, host: h ? h.p : 0, clk: w.clock(), kv, tun: w.tun, ents: [...w.ents.values()], players: [...w.cl.values()].filter(o => o !== c).map(o => o.pub()), chat: c.acc ? w.chat.filter(m => !A.blocked(c.acc, m.a)) : w.chat, me: me.data || null, pub: status.url });
+  c.send({ t: 'welcome', n: clock(), v: PROTO, p: c.p, base: c.base, resumed, since, rev: w.rev, w: { id: w.id, name: w.name, code: w.code, seed: w.seed, gv: w.gv, max: w.max, vr: w.vr, priv: w.priv, pvp: w.pvp, sr: w.sr, ws: w.ws, hostName: w.hostName, on: ONLINE || HOSTED ? 1 : 0, turn: TURN || undefined }, name, acc: c.acc, mine: isHost, host: h ? h.p : 0, clk: w.clock(), kv, tun: w.tun, ents: [...w.ents.values()], players: [...w.cl.values()].filter(o => o !== c).map(o => o.pub()), chat: c.acc ? w.chat.filter(m => !A.blocked(c.acc, m.a)) : w.chat, me: me.data || null, pub: status.url });
   w.all({ t: 'join', pl: c.pub(), re: resumed ? 1 : 0 }, c); w.hostMsg(); w.all(w.clock()); news(w);
   log(name + (resumed ? ' reconnected to "' : ' joined "') + w.name + '", ' + w.live() + '/' + w.max + ' playing')
 }
@@ -246,9 +250,9 @@ function sendFile(q, r, u) {
   })
 }
 const listing = () => [...worlds.values()].filter(w => !w.closed).map(w => w.info()).sort((a, b) => b.players - a.players || a.name.localeCompare(b.name));
-/* behind the tunnel every visitor seems to come from this phone, so Cloudflare names the real address */
-const from = q => { const a = String(q.socket.remoteAddress || '').replace('::ffff:', ''); return ONLINE && /^(127\.|::1)/.test(a) && q.headers['cf-connecting-ip'] || a };
-const info = () => ({ app: 'tenth-song', v: PROTO, sid: SRV_ID, srv: S.meta('server'), name: SRV_NAME, mode: ONLINE ? 'online' : 'lan', url: status.url, ready: !!status.ready, tunnel: status.tunnel, https: status.https, lan: lanIPs().map(a => 'http://' + a + ':' + PORT), port: PORT });
+/* behind the tunnel or Railway's proxy every visitor seems to come from the same place, so the proxy names the real address */
+const from = q => { const a = String(q.socket.remoteAddress || '').replace('::ffff:', ''); if (HOSTED && q.headers['x-real-ip']) return q.headers['x-real-ip']; return ONLINE && /^(127\.|::1)/.test(a) && q.headers['cf-connecting-ip'] || a };
+const info = () => ({ app: 'tenth-song', v: PROTO, sid: SRV_ID, srv: S.meta('server'), name: SRV_NAME, mode: ONLINE || HOSTED ? 'online' : 'lan', url: status.url, ready: !!status.ready, tunnel: status.tunnel, https: status.https, lan: lanIPs().map(a => 'http://' + a + ':' + PORT), port: PORT });
 function onReq(q, r) {
   const u = q.url.split('?')[0]; const J = (o, s = 200) => { const b = JSON.stringify(o); r.writeHead(s, { 'content-type': 'application/json', 'cache-control': 'no-store', 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type', 'access-control-allow-private-network': 'true' }); r.end(b) };
   if (q.method === 'OPTIONS') return J({});
@@ -320,7 +324,7 @@ function banner() {
   if (ONLINE) { l.push('  Public address  ' + (status.url ? status.url + (status.ready ? '' : '   (Cloudflare is still publishing it)') : status.tunnel + '…')); l.push('  Quick Tunnels are for development and testing: no uptime promise,'); l.push('  and the address changes every time the tunnel starts.') } l.push('  ' + '-'.repeat(52), '  Keep this window open. Stop the server with Ctrl+C.', ''); console.log(l.join('\n'))
 }
 door.on('error', e => { console.error(e.code === 'EADDRINUSE' ? 'Port ' + PORT + ' is already in use. The server may already be running in another Termux window.\nUse another port with:  node server.js --port ' + (PORT + 1) : 'Could not start: ' + e.message); process.exit(1) });
-if (!RESET) door.listen(PORT, () => { setTimeout(banner, 300); beacon(); if (ONLINE) tunnel() });
+if (!RESET) door.listen(HOSTED ? { port: PORT, host: '0.0.0.0' } : { port: PORT }, () => { setTimeout(banner, 300); beacon(); if (ONLINE) tunnel() });
 let lt = Date.now(); setInterval(() => { const n = Date.now(), dt = Math.min(5, (n - lt) / 1000); lt = n; for (const w of worlds.values()) w.tick(dt) }, 250);
 setInterval(() => { for (const w of worlds.values()) if (w.dirty) { w.hd = true; w.dirty = false } }, 12000);
 setInterval(flush, 300); setInterval(() => { try { S.alive() } catch (e) { } }, 10000);
